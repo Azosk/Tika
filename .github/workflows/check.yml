@@ -63,6 +63,7 @@ jobs:
       - name: Check offline extraction
         run: |
           opts=(--rm --network none --hostname localhost --read-only --cpus 1 --memory 512m
+                --cap-drop ALL --security-opt no-new-privileges
                 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m -v "$PWD/input:/input:ro")
           test "$(docker run "${opts[@]}" --entrypoint id cli -u)" = 1001
           docker run "${opts[@]}" cli > help 2>&1
