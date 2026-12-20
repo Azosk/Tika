@@ -1,0 +1,88 @@
+name: CLI checks
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build for the native runner
+        run: |
+          uname -m
+          docker build -t cli - < Dockerfile
+          docker image inspect cli --format '{{.Architecture}} {{.Size}} {{.Config.User}}'
+      - name: Generate synthetic documents
+        run: |
+          set -eu
+          mkdir -p input word/_rels sheet/_rels sheet/xl/_rels sheet/xl/worksheets
+          cd input
+          awk 'BEGIN {
+            emit("%PDF-1.4")
+            obj("<< /Type /Catalog /Pages 2 0 R >>")
+            obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>")
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            s="BT /F1 14 Tf 30 100 Td (Invoice 314) Tj ET"
+            obj("<< /Length " length(s) " >>\nstream\n" s "\nendstream")
+            start=n
+            print "xref\n0 6\n0000000000 65535 f "
+            for(i=1;i<=5;i++) printf "%010d 00000 n \n",offset[i]
+            print "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" start "\n%%EOF"
+          }
+          function emit(s){print s; n+=length(s)+1}
+          function obj(s){offset[++k]=n; emit(k " 0 obj\n" s "\nendobj")}' > sample.pdf
+          cd ..
+          ns=http://schemas.openxmlformats.org
+          rel=$ns/officeDocument/2006/relationships
+          types=application/vnd.openxmlformats-officedocument
+          relationships() {
+            echo "<Relationships xmlns='$ns/package/2006/relationships'><Relationship Id='rId1' Type='$rel/$1' Target='$2'/></Relationships>"
+          }
+          package() {
+            relationships officeDocument "$1" > _rels/.rels
+            echo "<Types xmlns='$ns/package/2006/content-types'><Default Extension='rels' ContentType='application/vnd.openxmlformats-package.relationships+xml'/><Override PartName='/$1' ContentType='$types.$2.main+xml'/>$3</Types>" > '[Content_Types].xml'
+            zip -q -r "../input/sample.$4" .
+          }
+          cd word
+          echo "<w:document xmlns:w='$ns/wordprocessingml/2006/main'><w:body><w:p><w:r><w:t>Project Orchid</w:t></w:r></w:p></w:body></w:document>" > document.xml
+          package document.xml wordprocessingml.document '' docx
+          cd ../sheet
+          ss=$ns/spreadsheetml/2006/main
+          echo "<workbook xmlns='$ss' xmlns:r='$rel'><sheets><sheet name='Orders' sheetId='1' r:id='rId1'/></sheets></workbook>" > xl/workbook.xml
+          relationships worksheet worksheets/sheet1.xml > xl/_rels/workbook.xml.rels
+          echo "<worksheet xmlns='$ss'><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>Units</t></is></c><c r='B1'><v>42</v></c></row></sheetData></worksheet>" > xl/worksheets/sheet1.xml
+          package xl/workbook.xml spreadsheetml.sheet "<Override PartName='/xl/worksheets/sheet1.xml' ContentType='$types.spreadsheetml.worksheet+xml'/>" xlsx
+      - name: Check offline extraction
+        run: |
+          opts=(--rm --network none --hostname localhost --read-only --cpus 1 --memory 512m
+                --cap-drop ALL --security-opt no-new-privileges
+                --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m -v "$PWD/input:/input:ro")
+          test "$(docker run "${opts[@]}" --entrypoint id cli -u)" = 1001
+          docker run "${opts[@]}" cli > help 2>&1
+          grep -F -- '--help' help
+          docker run "${opts[@]}" cli --version | grep -Fx 'Apache Tika 4.3.0'
+          for ext in pdf docx xlsx; do
+            case $ext in
+              pdf) expected='Invoice 314' ;;
+              docx) expected='Project Orchid' ;;
+              xlsx) expected='|Units|42|' ;;
+            esac
+            time docker run "${opts[@]}" cli -J /input/sample.$ext > result.json
+            jq -e --arg value "$expected" '.[0]["tk:content"] | contains($value)' result.json
+            time docker run "${opts[@]}" cli --md /input/sample.$ext > result.md
+            grep -Fx "$expected" result.md
+            # Separate measurement includes the shell and filesystem cache.
+            docker run "${opts[@]}" --entrypoint sh cli -ec '
+              java -jar tika-app-4.3.0.jar --md "$1" >/dev/null
+              printf "Peak bytes for %s " "$1"
+              cat /sys/fs/cgroup/memory.peak
+            ' sh /input/sample.$ext
+          done
