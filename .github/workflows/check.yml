@@ -78,4 +78,10 @@ jobs:
             jq -e --arg value "$expected" '.[0]["tk:content"] | contains($value)' result.json
             time docker run "${opts[@]}" cli --md /input/sample.$ext > result.md
             grep -Fx "$expected" result.md
+            # Separate measurement includes the shell and filesystem cache.
+            docker run "${opts[@]}" --entrypoint sh cli -ec '
+              java -jar tika-app-4.3.0.jar --md "$1" >/dev/null
+              printf "Peak bytes for %s " "$1"
+              cat /sys/fs/cgroup/memory.peak
+            ' sh /input/sample.$ext
           done
